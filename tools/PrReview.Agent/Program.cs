@@ -1,237 +1,302 @@
-﻿using System.Net.Http.Headers;
+﻿using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
 
 // =====================
-// ENV VALIDATION
+// SETUP
 // =====================
-var openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY")
-    ?? throw new Exception("OPENAI_API_KEY not found");
-
-var githubToken = Environment.GetEnvironmentVariable("GITHUB_TOKEN")
-    ?? throw new Exception("GITHUB_TOKEN not found");
-
-// =====================
-// READ STANDARDS
-// =====================
-var standards = File.ReadAllText("docs/pr-standards.md");
-
-// =====================
-// READ PR NUMBER FROM EVENT
-// =====================
-var eventPath = Environment.GetEnvironmentVariable("GITHUB_EVENT_PATH")
-    ?? throw new Exception("GITHUB_EVENT_PATH not found");
-
-var eventJson = await File.ReadAllTextAsync(eventPath);
-using var eventDoc = JsonDocument.Parse(eventJson);
-
-var prNumber = eventDoc.RootElement
-    .GetProperty("pull_request")
-    .GetProperty("number")
-    .GetInt32();
-
-// =====================
-// READ REPOSITORY
-// =====================
-var repo = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY")
-    ?? throw new Exception("GITHUB_REPOSITORY not found");
-
-// =====================
-// HTTP CLIENT (GitHub)
-// =====================
-var http = new HttpClient();
-http.DefaultRequestHeaders.UserAgent.ParseAdd("pr-review-agent");
-http.DefaultRequestHeaders.Authorization =
-    new AuthenticationHeaderValue("Bearer", githubToken);
-
-// Request diff
-http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github.v3.diff");
-
-var diffUrl = $"https://api.github.com/repos/{repo}/pulls/{prNumber}";
-var diff = await http.GetStringAsync(diffUrl);
-
-Console.WriteLine($"PR #{prNumber} diff length: {diff.Length}");
-
-// =====================
-// BUILD PROMPT
-// =====================
-var jsonSchema = """
+using var loggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o =>
 {
-  "summary": "",
-  "violations": [
-    {
-      "file": "",
-      "rule": "",
-      "severity": "",
-      "reason": "",
-      "suggestion": ""
-    }
-  ]
+    o.SingleLine = true;
+    o.TimestampFormat = "HH:mm:ss ";
+}));
+var log = loggerFactory.CreateLogger("PrReview");
+
+using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+var ct = cts.Token;
+
+const string CommentMarker = "<!-- pr-review-agent -->";
+const int MaxDiffChars = 150_000;
+
+var anthropicKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
+if (string.IsNullOrWhiteSpace(anthropicKey))
+{
+    // Ex.: PR vindo de fork, onde os secrets não são expostos. Sai limpo.
+    Console.WriteLine("::warning::ANTHROPIC_API_KEY not set; skipping PR review.");
+    return 0;
 }
-""";
 
-var prompt = $"""
-You are a senior .NET software architect performing a Pull Request review.
+var githubToken = Required("GITHUB_TOKEN");
+var repo = Required("GITHUB_REPOSITORY");
+var eventPath = Required("GITHUB_EVENT_PATH");
+var model = Environment.GetEnvironmentVariable("ANTHROPIC_MODEL") is { Length: > 0 } m ? m : "claude-sonnet-5-5";
+var standardsPath = Environment.GetEnvironmentVariable("PR_STANDARDS_PATH") is { Length: > 0 } p ? p : "docs/pr-standards.md";
 
-Team standards:
-{standards}
+var standards = await File.ReadAllTextAsync(standardsPath, ct);
 
-Pull Request diff:
-{diff}
+using var eventDoc = JsonDocument.Parse(await File.ReadAllTextAsync(eventPath, ct));
+var prNumber = eventDoc.RootElement.GetProperty("pull_request").GetProperty("number").GetInt32();
 
-Tasks:
-- Validate the PR against the standards
-- Identify violations
-- Classify severity as Low, Medium, or High
-- Suggest concrete improvements
+using var github = new HttpClient { BaseAddress = new Uri("https://api.github.com/") };
+github.DefaultRequestHeaders.UserAgent.ParseAdd("pr-review-agent");
+github.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", githubToken);
+github.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
 
-Respond ONLY in JSON using this schema:
-{jsonSchema}
-""";
+using var anthropic = new HttpClient { BaseAddress = new Uri("https://api.anthropic.com/"), Timeout = TimeSpan.FromMinutes(3) };
+anthropic.DefaultRequestHeaders.Add("x-api-key", anthropicKey);
+anthropic.DefaultRequestHeaders.Add("anthropic-version", "2023-06-01");
 
 // =====================
-// CALL OPENAI
+// DIFF
 // =====================
-var openAiRequest = new
+var rawDiff = await SendWithRetryAsync(github, () =>
 {
-    model = "gpt-4.1",
-    messages = new[]
-    {
-        new { role = "user", content = prompt }
+    var req = new HttpRequestMessage(HttpMethod.Get, $"repos/{repo}/pulls/{prNumber}");
+    req.Headers.Accept.ParseAdd("application/vnd.github.v3.diff");
+    return req;
+}, log, ct);
+
+var (diff, skippedFiles, truncated) = FilterDiff(rawDiff, MaxDiffChars);
+log.LogInformation("PR #{Pr}: diff {Raw} chars, {Used} sent, {Skipped} files skipped, truncated={Truncated}",
+    prNumber, rawDiff.Length, diff.Length, skippedFiles.Count, truncated);
+
+if (diff.Trim().Length == 0)
+{
+    await UpsertCommentAsync(github, repo, prNumber,
+        $"{CommentMarker}\n## 🤖 Automated PR Review\n\nNo reviewable changes (only lockfiles, binaries or generated files).",
+        log, ct);
+    return 0;
+}
+
+// =====================
+// REVIEW (Claude, saída estruturada via tool use)
+// =====================
+var reviewSchema = JsonNode.Parse("""
+{
+  "type": "object",
+  "properties": {
+    "summary": { "type": "string", "description": "2-4 sentence overall assessment" },
+    "violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": "integer", "description": "Line in the new file, if known" },
+          "rule": { "type": "string", "description": "The standard that was violated, quoted from the standards" },
+          "severity": { "type": "string", "enum": ["Low", "Medium", "High"] },
+          "reason": { "type": "string" },
+          "suggestion": { "type": "string" }
+        },
+        "required": ["file", "rule", "severity", "reason", "suggestion"]
+      }
     }
+  },
+  "required": ["summary", "violations"]
+}
+""")!;
+
+var system = """
+You are a senior software architect reviewing a GitHub Pull Request.
+Judge the diff ONLY against the team standards provided. Do not invent rules.
+Report a violation only when the diff itself shows it; if unsure, leave it out.
+Use the severity written next to each rule in the standards when present.
+Write the summary and reasons in the same language as the standards.
+""";
+
+var userContent = new StringBuilder()
+    .AppendLine("<standards>").AppendLine(standards).AppendLine("</standards>")
+    .AppendLine()
+    .AppendLine("<diff>").AppendLine(diff).AppendLine("</diff>");
+if (truncated)
+    userContent.AppendLine("\nNote: the diff was truncated; review only what is shown.");
+
+var body = new JsonObject
+{
+    ["model"] = model,
+    ["max_tokens"] = 4096,
+    ["system"] = system,
+    ["tools"] = new JsonArray(new JsonObject
+    {
+        ["name"] = "submit_review",
+        ["description"] = "Submit the structured PR review.",
+        ["input_schema"] = reviewSchema,
+    }),
+    ["tool_choice"] = new JsonObject { ["type"] = "tool", ["name"] = "submit_review" },
+    ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = userContent.ToString() }),
 };
 
-var openAiHttp = new HttpClient();
-openAiHttp.DefaultRequestHeaders.Authorization =
-    new AuthenticationHeaderValue("Bearer", openAiKey);
-
-var aiRequest = new HttpRequestMessage(
-    HttpMethod.Post,
-    "https://api.openai.com/v1/chat/completions");
-
-aiRequest.Content = new StringContent(
-    JsonSerializer.Serialize(openAiRequest),
-    Encoding.UTF8,
-    "application/json");
-
-var aiResponse = await openAiHttp.SendAsync(aiRequest);
-aiResponse.EnsureSuccessStatusCode();
-
-var aiContent = await aiResponse.Content.ReadAsStringAsync();
-
-// =====================
-// PARSE OPENAI RESPONSE
-// =====================
-using var aiDoc = JsonDocument.Parse(aiContent);
-
-var aiMessage = aiDoc.RootElement
-    .GetProperty("choices")[0]
-    .GetProperty("message")
-    .GetProperty("content")
-    .GetString()
-    ?? throw new Exception("Empty AI response");
-
-var cleanJson = ExtractPureJson(aiMessage);
-using var reviewDoc = JsonDocument.Parse(cleanJson);
-
-
-// =====================
-// BUILD MARKDOWN COMMENT
-// =====================
-var summary = reviewDoc.RootElement.GetProperty("summary").GetString();
-var violations = reviewDoc.RootElement.GetProperty("violations");
-
-var sb = new StringBuilder();
-sb.AppendLine("## 🤖 Automated PR Review");
-sb.AppendLine();
-sb.AppendLine($"**Summary:** {summary}");
-sb.AppendLine();
-
-bool hasHighSeverity = false;
-
-if (violations.GetArrayLength() == 0)
+var aiJson = await SendWithRetryAsync(anthropic, () => new HttpRequestMessage(HttpMethod.Post, "v1/messages")
 {
-    sb.AppendLine("✅ No violations found.");
+    Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+}, log, ct);
+
+using var aiDoc = JsonDocument.Parse(aiJson);
+var review = aiDoc.RootElement.GetProperty("content").EnumerateArray()
+    .FirstOrDefault(c => c.GetProperty("type").GetString() == "tool_use");
+if (review.ValueKind == JsonValueKind.Undefined)
+    throw new InvalidOperationException("Model did not return the submit_review tool call.");
+var input = review.GetProperty("input");
+
+if (aiDoc.RootElement.TryGetProperty("usage", out var usage))
+    log.LogInformation("Tokens: input={In} output={Out} model={Model}",
+        usage.GetProperty("input_tokens").GetInt32(), usage.GetProperty("output_tokens").GetInt32(), model);
+
+// =====================
+// COMMENT
+// =====================
+var (markdown, hasHigh) = BuildComment(input, skippedFiles, truncated, model);
+await UpsertCommentAsync(github, repo, prNumber, markdown, log, ct);
+
+if (hasHigh)
+{
+    log.LogWarning("High severity violations found. Failing the check.");
+    return 1;
 }
-else
+return 0;
+
+// =====================
+// HELPERS
+// =====================
+static string Required(string name) =>
+    Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : throw new InvalidOperationException($"{name} not set");
+
+static async Task<string> SendWithRetryAsync(HttpClient http, Func<HttpRequestMessage> factory, ILogger log, CancellationToken ct)
 {
-    sb.AppendLine("### 🚨 Violations");
+    const int maxAttempts = 4;
+    for (var attempt = 1; ; attempt++)
+    {
+        using var req = factory();
+        using var resp = await http.SendAsync(req, ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (resp.IsSuccessStatusCode)
+            return text;
+
+        var status = (int)resp.StatusCode;
+        var transient = resp.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout
+                        || status >= 500; // inclui 529 (overloaded) da Anthropic
+        if (!transient || attempt == maxAttempts)
+            throw new HttpRequestException($"{req.Method} {req.RequestUri} failed: {status} {text}");
+
+        var delay = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(Math.Pow(2, attempt));
+        log.LogWarning("HTTP {Status} on attempt {Attempt}; retrying in {Delay}s", status, attempt, delay.TotalSeconds);
+        await Task.Delay(delay, ct);
+    }
+}
+
+static (string Diff, List<string> Skipped, bool Truncated) FilterDiff(string raw, int maxChars)
+{
+    string[] skipSuffixes =
+    [
+        ".lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "packages.lock.json",
+        ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".dll", ".exe", ".snap",
+        ".min.js", ".min.css", ".Designer.cs",
+    ];
+    var skipped = new List<string>();
+    var kept = new StringBuilder();
+
+    foreach (var chunk in raw.Split("diff --git ", StringSplitOptions.RemoveEmptyEntries))
+    {
+        var header = chunk[..Math.Max(0, chunk.IndexOf('\n'))];
+        var path = header.Split(" b/").LastOrDefault()?.Trim() ?? header;
+        var isMigration = path.Contains("/Migrations/", StringComparison.OrdinalIgnoreCase);
+        if (isMigration || skipSuffixes.Any(s => path.EndsWith(s, StringComparison.OrdinalIgnoreCase))
+            || chunk.Contains("\nBinary files "))
+        {
+            skipped.Add(path);
+            continue;
+        }
+        kept.Append("diff --git ").Append(chunk);
+    }
+
+    var diff = kept.ToString();
+    return diff.Length > maxChars ? (diff[..maxChars], skipped, true) : (diff, skipped, false);
+}
+
+static (string Markdown, bool HasHigh) BuildComment(JsonElement input, List<string> skipped, bool truncated, string model)
+{
+    var sb = new StringBuilder();
+    sb.AppendLine(CommentMarker);
+    sb.AppendLine("## 🤖 Automated PR Review");
+    sb.AppendLine();
+    sb.AppendLine($"**Summary:** {input.GetProperty("summary").GetString()}");
     sb.AppendLine();
 
-    foreach (var v in violations.EnumerateArray())
+    var hasHigh = false;
+    var violations = input.TryGetProperty("violations", out var v) ? v : default;
+    if (violations.ValueKind != JsonValueKind.Array || violations.GetArrayLength() == 0)
     {
-        var file = v.GetProperty("file").GetString();
-        var rule = v.GetProperty("rule").GetString();
-        var severity = v.GetProperty("severity").GetString();
-        var reason = v.GetProperty("reason").GetString();
-        var suggestion = v.GetProperty("suggestion").GetString();
-
-        if (severity?.Equals("High", StringComparison.OrdinalIgnoreCase) == true)
-            hasHighSeverity = true;
-
-        sb.AppendLine($"- **{file}**");
-        sb.AppendLine($"  - Rule: {rule}");
-        sb.AppendLine($"  - Severity: **{severity}**");
-        sb.AppendLine($"  - Reason: {reason}");
-        sb.AppendLine($"  - Suggestion: {suggestion}");
-        sb.AppendLine();
+        sb.AppendLine("✅ No violations found.");
     }
-}
-
-var markdownComment = sb.ToString();
-
-// =====================
-// COMMENT ON PR
-// =====================
-var commentUrl = $"https://api.github.com/repos/{repo}/issues/{prNumber}/comments";
-
-var commentPayload = new
-{
-    body = markdownComment
-};
-
-var commentContent = new StringContent(
-    JsonSerializer.Serialize(commentPayload),
-    Encoding.UTF8,
-    "application/json");
-
-var commentResponse = await http.PostAsync(commentUrl, commentContent);
-commentResponse.EnsureSuccessStatusCode();
-
-Console.WriteLine("PR comment posted successfully");
-
-// =====================
-// OPTIONAL: FAIL PIPELINE
-// =====================
-if (hasHighSeverity)
-{
-    Console.WriteLine("High severity violations found. Failing pipeline.");
-    Environment.Exit(1);
-}
-
-static string ExtractPureJson(string content)
-{
-    if (string.IsNullOrWhiteSpace(content))
-        throw new Exception("Empty AI response");
-
-    content = content.Trim();
-
-    // Remove markdown fences ```json ``` 
-    if (content.StartsWith("```"))
+    else
     {
-        content = content
-            .Replace("```json", "", StringComparison.OrdinalIgnoreCase)
-            .Replace("```", "")
-            .Trim();
+        sb.AppendLine("| Severity | File | Rule | Reason | Suggestion |");
+        sb.AppendLine("|---|---|---|---|---|");
+        var ordered = violations.EnumerateArray()
+            .OrderBy(x => x.GetProperty("severity").GetString() switch { "High" => 0, "Medium" => 1, _ => 2 });
+        foreach (var x in ordered)
+        {
+            var severity = x.GetProperty("severity").GetString() ?? "Low";
+            hasHigh |= severity.Equals("High", StringComparison.OrdinalIgnoreCase);
+            var file = x.GetProperty("file").GetString();
+            if (x.TryGetProperty("line", out var line) && line.ValueKind == JsonValueKind.Number)
+                file += $":{line.GetInt32()}";
+            var icon = severity switch { "High" => "🔴", "Medium" => "🟠", _ => "🟡" };
+            sb.AppendLine($"| {icon} {severity} | `{Cell(file)}` | {Cell(x.GetProperty("rule").GetString())} | " +
+                          $"{Cell(x.GetProperty("reason").GetString())} | {Cell(x.GetProperty("suggestion").GetString())} |");
+        }
     }
 
-    // Extract only the JSON object
-    var firstBrace = content.IndexOf('{');
-    var lastBrace = content.LastIndexOf('}');
+    sb.AppendLine();
+    if (skipped.Count > 0)
+        sb.AppendLine($"<sub>Skipped {skipped.Count} file(s): lockfiles, binaries, migrations or generated code.</sub><br>");
+    if (truncated)
+        sb.AppendLine("<sub>⚠️ Diff truncated: only the first part was reviewed.</sub><br>");
+    sb.AppendLine($"<sub>Model: {model}. This comment is updated on every push.</sub>");
+    return (sb.ToString(), hasHigh);
 
-    if (firstBrace < 0 || lastBrace <= firstBrace)
-        throw new Exception("Invalid JSON returned by AI");
-
-    return content.Substring(firstBrace, lastBrace - firstBrace + 1);
+    static string Cell(string? s) => (s ?? "").Replace("|", "\\|").ReplaceLineEndings(" ");
 }
 
+static async Task UpsertCommentAsync(HttpClient github, string repo, int pr, string body, ILogger log, CancellationToken ct)
+{
+    var payload = new JsonObject { ["body"] = body }.ToJsonString();
+    long? existingId = null;
+
+    for (var page = 1; existingId is null; page++)
+    {
+        var json = await SendWithRetryAsync(github,
+            () => new HttpRequestMessage(HttpMethod.Get, $"repos/{repo}/issues/{pr}/comments?per_page=100&page={page}"), log, ct);
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.GetArrayLength() == 0)
+            break;
+        foreach (var c in doc.RootElement.EnumerateArray())
+        {
+            if (c.GetProperty("body").GetString()?.Contains(CommentMarker) == true)
+            {
+                existingId = c.GetProperty("id").GetInt64();
+                break;
+            }
+        }
+    }
+
+    if (existingId is { } id)
+    {
+        await SendWithRetryAsync(github, () => new HttpRequestMessage(HttpMethod.Patch, $"repos/{repo}/issues/comments/{id}")
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+        }, log, ct);
+        log.LogInformation("Updated review comment {Id}", id);
+    }
+    else
+    {
+        await SendWithRetryAsync(github, () => new HttpRequestMessage(HttpMethod.Post, $"repos/{repo}/issues/{pr}/comments")
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+        }, log, ct);
+        log.LogInformation("Posted review comment");
+    }
+}
