@@ -21,7 +21,7 @@ The agent **does not replace human reviewers**. It gives objective, repeatable a
 
 - Standards-as-code: rules versioned in Git, per repository
 - Real diff analysis, filtered and size-capped (150k chars)
-- Structured output via Claude tool use (`submit_review`)
+- Structured output via Claude structured outputs (`output_config.format` com JSON Schema)
 - Idempotent comment (one per PR, updated in place)
 - Retry with backoff on 429 / 5xx / 529
 - Clean skip when the API key is missing (e.g. PRs from forks)

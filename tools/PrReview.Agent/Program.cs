@@ -15,6 +15,10 @@ using var loggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o =>
 }));
 var log = loggerFactory.CreateLogger("PrReview");
 
+// Mostra o motivo da falha como anotação no check do PR, não só no log.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+    Console.WriteLine($"::error title=PR review agent::{(e.ExceptionObject as Exception)?.Message.ReplaceLineEndings(" ")}");
+
 using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
 var ct = cts.Token;
 
@@ -72,7 +76,7 @@ if (diff.Trim().Length == 0)
 }
 
 // =====================
-// REVIEW (Claude, saída estruturada via tool use)
+// REVIEW (Claude, saída estruturada via structured outputs)
 // =====================
 var reviewSchema = JsonNode.Parse("""
 {
@@ -91,11 +95,13 @@ var reviewSchema = JsonNode.Parse("""
           "reason": { "type": "string" },
           "suggestion": { "type": "string" }
         },
-        "required": ["file", "rule", "severity", "reason", "suggestion"]
+        "required": ["file", "rule", "severity", "reason", "suggestion"],
+        "additionalProperties": false
       }
     }
   },
-  "required": ["summary", "violations"]
+  "required": ["summary", "violations"],
+  "additionalProperties": false
 }
 """)!;
 
@@ -119,13 +125,12 @@ var body = new JsonObject
     ["model"] = model,
     ["max_tokens"] = 4096,
     ["system"] = system,
-    ["tools"] = new JsonArray(new JsonObject
+    // Structured outputs: a resposta vem como JSON validado contra o schema.
+    // (tool_choice forçado não é aceito pelos modelos atuais.)
+    ["output_config"] = new JsonObject
     {
-        ["name"] = "submit_review",
-        ["description"] = "Submit the structured PR review.",
-        ["input_schema"] = reviewSchema,
-    }),
-    ["tool_choice"] = new JsonObject { ["type"] = "tool", ["name"] = "submit_review" },
+        ["format"] = new JsonObject { ["type"] = "json_schema", ["schema"] = reviewSchema },
+    },
     ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = userContent.ToString() }),
 };
 
@@ -135,11 +140,16 @@ var aiJson = await SendWithRetryAsync(anthropic, () => new HttpRequestMessage(Ht
 }, log, ct);
 
 using var aiDoc = JsonDocument.Parse(aiJson);
-var review = aiDoc.RootElement.GetProperty("content").EnumerateArray()
-    .FirstOrDefault(c => c.GetProperty("type").GetString() == "tool_use");
-if (review.ValueKind == JsonValueKind.Undefined)
-    throw new InvalidOperationException("Model did not return the submit_review tool call.");
-var input = review.GetProperty("input");
+var stopReason = aiDoc.RootElement.TryGetProperty("stop_reason", out var sr) ? sr.GetString() : null;
+if (stopReason is "max_tokens" or "refusal")
+    throw new InvalidOperationException($"Model stopped before finishing the review (stop_reason={stopReason}).");
+var reviewText = aiDoc.RootElement.GetProperty("content").EnumerateArray()
+    .Where(c => c.GetProperty("type").GetString() == "text")
+    .Select(c => c.GetProperty("text").GetString())
+    .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t))
+    ?? throw new InvalidOperationException("Model returned no review text.");
+using var reviewDoc = JsonDocument.Parse(reviewText);
+var input = reviewDoc.RootElement;
 
 if (aiDoc.RootElement.TryGetProperty("usage", out var usage))
     log.LogInformation("Tokens: input={In} output={Out} model={Model}",
