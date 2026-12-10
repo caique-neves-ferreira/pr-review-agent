@@ -1,243 +1,113 @@
-# 🤖 PR Review Agent (.NET + OpenAI + GitHub)
+# 🤖 PR Review Agent (.NET 10 + Claude + GitHub Actions)
 
-An **automated Pull Request review agent** built with **.NET 8**, **GitHub Actions**, and **OpenAI**, designed to validate Pull Requests against **team-defined standards** and act as a **quality gate** before merging into protected branches.
+An **automated Pull Request review agent** built with **.NET 10**, **GitHub Actions** and the **Anthropic Claude API**. It validates every Pull Request against **team-defined standards written in Markdown** and can act as a **quality gate** before merging into protected branches.
 
-This project demonstrates how to apply **AI in real-world software engineering workflows**, focusing on **code quality, architecture consistency, and governance**.
-
----
-
-## 🎯 Purpose
-
-The PR Review Agent was created to solve common problems in development teams:
-
-- Inconsistent code reviews
-- Subjective feedback
-- Architectural drift
-- Lack of automated governance
-- Over-reliance on senior engineers for basic validations
-
-The agent **does not replace human reviewers**.  
-Instead, it provides **objective, repeatable, and transparent validation** before a PR is merged.
+The agent **does not replace human reviewers**. It gives objective, repeatable and transparent validation of the rules your team already agreed on.
 
 ---
 
-## ⚙️ How the Agent Works
+## ⚙️ How it works
 
-1. A Pull Request is created or updated on GitHub
-2. GitHub Actions is triggered automatically
-3. The agent:
-   - Reads validation criteria defined by the team
-   - Collects the real PR diff from GitHub
-   - Sends the context to OpenAI
-   - Receives a structured JSON review
-   - Posts a comment directly on the PR
-   - (Optional) Fails the pipeline if critical violations are found
-4. The PR can only be merged if:
-   - The agent passes
-   - A human approval is given
+1. A Pull Request is opened or updated.
+2. GitHub Actions runs the agent, which:
+   - reads the standards from `docs/pr-standards.md`;
+   - fetches the real PR diff from the GitHub API, skipping lockfiles, binaries, migrations and generated code;
+   - sends standards + diff to Claude, forcing a **structured tool call** (JSON schema), so there is no fragile parsing of free text;
+   - posts **one** review comment on the PR and **updates the same comment** on every new push;
+   - fails the check when a **High** severity violation is found.
+3. With branch protection, the PR merges only when the agent passes **and** a human approves.
 
----
+## ✨ Features
 
-## ✨ Key Features
-
-- ✅ **Automatic PR execution**
-- ✅ **Standards-as-code** (criteria versioned in Git)
-- ✅ **Real diff analysis** (not metadata-only)
-- ✅ **Structured AI output (JSON)**
-- ✅ **Automatic PR comments**
-- ✅ **Merge blocking on critical issues**
-- ✅ **No manual triggers**
-- ✅ **Zero changes to production code**
+- Standards-as-code: rules versioned in Git, per repository
+- Real diff analysis, filtered and size-capped (150k chars)
+- Structured output via Claude tool use (`submit_review`)
+- Idempotent comment (one per PR, updated in place)
+- Retry with backoff on 429 / 5xx / 529
+- Clean skip when the API key is missing (e.g. PRs from forks)
+- Token usage logged on every run
+- Merge blocking on High severity
 
 ---
 
-## 📁 Recommended Structure (Plug-and-Play)
+## 🚀 Setup in this repository
 
-The PR Review Agent was designed to be **plug-and-play**.
+1. Create an API key at <https://console.anthropic.com/> → **API Keys**.
+2. In GitHub: **Settings → Secrets and variables → Actions → New repository secret**
+   - Name: `ANTHROPIC_API_KEY`
+   - Secret: your key (`sk-ant-...`)
+3. Edit `docs/pr-standards.md` with your rules.
 
-To use it in any project, you only need to **copy the `.github`, `docs`, and `tools` folders into the repository root** and **adjust the validation criteria written in Markdown**.
+❌ Never commit API keys.
 
-No additional code changes or configuration are required.
+## 🔌 Use it from another repository
 
----
+No need to copy code. Check this repository out inside the target repo's workflow and run it **from the target repo root**, so it reads the target's own `docs/pr-standards.md`:
 
-### How to use
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/checkout@v4
+  with:
+    repository: caique-neves-ferreira/pr-review-agent
+    ref: <commit-sha>          # pin a version
+    path: .pr-review-agent
+- uses: actions/setup-dotnet@v4
+  with:
+    dotnet-version: '10.0.x'
+- env:
+    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  run: dotnet run --project .pr-review-agent/tools/PrReview.Agent -c Release
+```
 
-1. Clone or copy the `https://github.com/caiqueves/pr-review-agent` folder
-2. Paste it into the **root of your target project**
-3. Create or update the validation rules at:
+The job needs `permissions: pull-requests: write`.
 
+## 🧠 Writing good standards
 
-## 📁 Repository Structure
-
-Recommended structure for using the agent inside a project:
-
-.
-├── pr-review-agent/ # Application source code
-├── docs/
-│ └── pr-standards.md # ✅ Validation criteria (standards-as-code)
-├── tools/
-│ └── PrReview.Agent/ # 🤖 PR Review Agent (.NET 8)
-│ ├── PrReview.Agent.csproj
-│ └── Program.cs
-├── .github/
-│ └── workflows/
-│ └── pr-review.yml # GitHub Actions workflow
-└── README.md
-.
-
----
-
-## 🧠 Validation Criteria (Standards)
-
-All validation rules are defined in a **Markdown file**, fully versioned and auditable.
-
-📍 **pr-review-agent\docs\pr-standards.md**
-
-### Example
+Good rules can be **checked by looking at the diff**; subjective rules produce noise. Put the severity next to each rule or group, and the agent uses it:
 
 ```md
-# PR Standards (.NET)
-
-## Architecture
-- Controllers must be thin
+## Architecture (High)
 - No business logic in controllers
 - Domain must not depend on Infrastructure
 
-## Async & Performance
-- All I/O must be async
+## Async (Medium)
 - Forbidden: .Result, .Wait()
 - Public async methods must receive CancellationToken
-
-## Code Quality
-- Methods should not exceed 50 lines
-- No Console.WriteLine (use ILogger)
 ```
 
-## 🔐 OpenAI API Key (Required)
+## 🔑 Environment variables
 
-The agent uses the **OpenAI API** to analyze Pull Requests.
+| Variable | Required | Description |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | yes | Claude API key (GitHub Secret). Missing → review skipped with a warning |
+| `GITHUB_TOKEN` | yes | Provided by GitHub Actions |
+| `GITHUB_REPOSITORY`, `GITHUB_EVENT_PATH` | yes | Provided by GitHub Actions |
+| `ANTHROPIC_MODEL` | no | Default `claude-sonnet-5-5`; use `claude-haiku-5-5` to cut cost |
+| `PR_STANDARDS_PATH` | no | Default `docs/pr-standards.md` |
 
-⚠️ **ChatGPT Plus is NOT the same as the OpenAI API.**  
-To run this agent, you must generate an **OpenAI API Key**.
-
----
-
-### 🔑 Generate an OpenAI API Key
-
-1. Access the OpenAI platform:  
-   👉 https://platform.openai.com/api-keys
-2. Log in with your OpenAI account
-3. Click **Create new secret key**
-4. Copy the generated key (it starts with `sk-...`)
-
-⚠️ The key is shown **only once**. Store it securely.
-
----
-
-## 🔒 Configure OpenAI Key in GitHub
-
-The API key must be stored securely using **GitHub Secrets**.
-
-### Steps
-
-1. Open your GitHub repository
-2. Go to **Settings**
-3. Navigate to:
-
-4. Click **New repository secret**
-5. Add the following:
-
-| Field  | Value |
-|------|------|
-| Name | `OPENAI_API_KEY` |
-| Secret | `sk-xxxxxxxxxxxxxxxx` |
-
-❌ **Never commit API keys to the repository.**
-
----
-
-## 🚀 GitHub Actions Configuration
-
-The agent runs automatically using **GitHub Actions** whenever a Pull Request is created or updated.
-
-### 📍 Workflow location
-
-**pr-review-agent\docs\pr-standards.md**
-
-## 🔑 Environment Variables Used
-
-| Variable | Description |
-|--------|------------|
-| `OPENAI_API_KEY` | OpenAI API key (configured as GitHub Secret) |
-| `GITHUB_TOKEN` | Automatically provided by GitHub |
-| `GITHUB_EVENT_PATH` | Path to the Pull Request event payload |
-| `GITHUB_REPOSITORY` | Repository identifier (`owner/repo`) |
-
----
-
-## 🧪 Local Development (Optional)
-
-You can run the agent locally by setting environment variables manually.
-
-### Windows (PowerShell)
+## 🧪 Run locally
 
 ```powershell
-$env:OPENAI_API_KEY="sk-xxx"
+$env:ANTHROPIC_API_KEY="sk-ant-xxx"
 $env:GITHUB_TOKEN="ghp_xxx"
 $env:GITHUB_REPOSITORY="owner/repo"
-$env:GITHUB_EVENT_PATH="event.json"
+$env:GITHUB_EVENT_PATH="event.json"   # {"pull_request":{"number":1}}
 
 dotnet run --project tools/PrReview.Agent
 ```
 
-## 🔐 Merge Control & Governance
+## 🔐 Merge control
 
-When combined with **Branch Protection Rules**, the agent becomes a **merge gate**.
+Branch protection on `main`: require a PR, require status checks (**PR Review Agent**), require one approval, disable bypass.
 
-### Recommended configuration for the `main` branch
+## 🧩 Roadmap
 
-- Require Pull Request
-- Require status checks to pass
-- Require **PR Review Agent**
-- Require manual approval
-- Disable bypass
-
-This ensures **no code reaches `main` without validation and authorization**.
-
----
-
-## 🧩 Extensibility
-
-This agent was designed to be extensible and adaptable:
-
+- Inline review comments anchored to the changed line (`pulls/{n}/reviews`)
 - Different standards per folder
-- Severity-based policies
-- Comment idempotency
-- Metrics and dashboards
-- Support for other languages
-
-**Contributions are welcome.**
-
----
-
-## 🏁 Final Notes
-
-This project demonstrates **real-world AI applied to software engineering**, not demos or toy examples.
-
-If you are interested in:
-
-- AI agents
-- .NET architecture
-- DevOps automation
-- Code governance
-
-Feel free to explore, fork, and improve.
-
----
+- Evaluation set: known PRs with expected verdicts, to measure false positives
+- Cost per PR in the comment
 
 ## 📄 License
 
-MIT (or adjust as needed)
-
-
+MIT
