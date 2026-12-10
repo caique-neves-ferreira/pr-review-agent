@@ -1,0 +1,39 @@
+name: PR Review Agent (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      fail-on-severity:
+        type: string
+        default: "high"
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repo revisado
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout do agente
+        uses: actions/checkout@v4
+        with:
+          repository: caique-neves-ferreira/pr-review-agent
+          path: .pr-agent
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Rodar agente
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          FAIL_ON: ${{ inputs.fail-on-severity }}
+        run: dotnet run --project .pr-agent/src/PrReviewAgent -c Release
